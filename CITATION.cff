@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "arc-budget: where test-time compute goes in an ARC-AGI-2 system"
+abstract: >-
+  Instrumentation, traces and analysis for a faithful reproduction of NVARC,
+  the ARC Prize 2025 winning solution, run on all 120 ARC-AGI-2 public
+  evaluation tasks under the competition's twelve-hour, four-L4 budget.
+  A single script re-derives every number in the accompanying ARC Prize 2026
+  Paper Track writeup from the committed traces.
+authors:
+  - given-names: "Manu Nicholas"
+    family-names: "Jacob"
+    affiliation: "Independent Researcher"
+    orcid: "https://orcid.org/0009-0007-6589-6572"
+type: software
+license: MIT-0
+repository-code: "https://github.com/manunicholasjacob/arc-budget"
+keywords:
+  - ARC-AGI
+  - test-time training
+  - test-time compute
+  - reproducibility
+  - ARC Prize

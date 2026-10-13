@@ -1,0 +1,17 @@
+{
+  "id": "manunicholasjacob/arc-budget-analysis",
+  "title": "ARC Budget analysis",
+  "code_file": "arc-budget-analysis.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "manunicholasjacob/arc-budget-artifacts"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

@@ -1,0 +1,17 @@
+{
+  "id": "manunicholasjacob/arc-budget-cpu",
+  "title": "ARC Budget: CPU program search (uniform baseline)",
+  "code_file": "arc-budget-cpu.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [],
+  "competition_sources": [
+    "arc-prize-2026-arc-agi-2"
+  ],
+  "kernel_sources": [],
+  "model_sources": []
+}

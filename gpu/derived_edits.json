@@ -1,0 +1,1329 @@
+{
+ "format": 1,
+ "source": "kaggle.com/code/kaiserm/nvarc-winning-solution-2025-4xl4s",
+ "files": {
+  "arc_solver_traced.py": {
+   "upstream": "arc_solver.py",
+   "upstream_sha256": "a7faf4d4eb9e6ba257653ad7beae697805157c02c16dd0be5acd1c166ae67a7a",
+   "sha256": "183b75a4d7c4559a1cc50aa60298b436d20cf564c92cef3ec80d91fa156d3fcb",
+   "ops": [
+    [
+     "insert",
+     [
+      "\"\"\"Instrumented NVARC solver.\n",
+      "\n",
+      "The solving logic is the ARC Prize 2025 winning solution (NVARC): a grid-SFT'd\n",
+      "Qwen3 with per-task LoRA test-time training, augmented decoding through a custom\n",
+      "depth-first beam, and augmentation re-scoring for candidate selection. That part\n",
+      "is not this project's contribution and is kept faithful to the original so that\n",
+      "measurements taken here describe the real system.\n",
+      "\n",
+      "What is added:\n",
+      "\n",
+      "  * a per-task telemetry record covering every stage boundary, so the cost of a\n",
+      "    task is decomposed rather than lumped into one wall-clock number;\n",
+      "  * per-decode-batch candidate logs, which let a smaller decode budget be\n",
+      "    *replayed* offline instead of re-run on the GPU;\n",
+      "  * a label-free screening block, computed straight after the first decode batch\n",
+      "    from quantities the pipeline already produces and currently throws away;\n",
+      "  * config knobs on the two budget axes (TTT augmentations, decode batches) so\n",
+      "    the budget-response curve can be swept.\n",
+      "\n",
+      "Correctness is evaluated inline when the split has published solutions, which is\n",
+      "only the case off the private leaderboard.\n",
+      "\"\"\"\n"
+     ]
+    ],
+    [
+     "copy",
+     0,
+     2
+    ],
+    [
+     "insert",
+     [
+      "from arc_paths import find_data, find_model\n"
+     ]
+    ],
+    [
+     "copy",
+     2,
+     6
+    ],
+    [
+     "insert",
+     [
+      "import json\n"
+     ]
+    ],
+    [
+     "copy",
+     6,
+     8
+    ],
+    [
+     "insert",
+     [
+      "import hashlib\n"
+     ]
+    ],
+    [
+     "copy",
+     8,
+     9
+    ],
+    [
+     "copy",
+     10,
+     27
+    ],
+    [
+     "insert",
+     [
+      "    \"0\": 0, \"1\": 1, \"2\": 2, \"3\": 3, \"4\": 4,\n",
+      "    \"5\": 5, \"6\": 6, \"7\": 7, \"8\": 8, \"9\": 9,\n",
+      "    \"\\u010a\": 10, \"<|im_end|>\": 15,\n"
+     ]
+    ],
+    [
+     "copy",
+     39,
+     48
+    ],
+    [
+     "insert",
+     [
+      "def cfg(name, default, cast=str):\n",
+      "    v = os.getenv(\"ARCB_\" + name)\n",
+      "    return default if v is None or v == \"\" else cast(v)\n",
+      "\n",
+      "\n",
+      "N_TRAIN_AUG = cfg(\"N_TRAIN_AUG\", 16, int)        # TTT budget axis\n",
+      "N_BATCH_GROUPS = cfg(\"N_BATCH_GROUPS\", 4, int)   # decode budget axis\n",
+      "# Number of colour permutations used for DECODING. NVARC uses 2, which crosses\n",
+      "# with transpose and 3 rotations to give 16 augmented views of each test input,\n",
+      "# consumed as 4 batches of 4. The reference run used only 8.7 h of its 11.8 h\n",
+      "# budget, so more views are affordable, and both the oracle and the vote improve\n",
+      "# monotonically with decode batches (23.0 -> 30.3 -> 35.0 -> 36.8 oracle).\n",
+      "DECODE_AUG_N = cfg(\"DECODE_AUG_N\", 2, int)\n",
+      "TASK_SECONDS = cfg(\"TASK_SECONDS\", 1200.0, float)\n",
+      "\n",
+      "# Proportional-share cap. Instead of a constant per-task cap, recompute it from\n",
+      "# what is actually left: cap = alpha * (time remaining) * (workers) / (tasks left).\n",
+      "# alpha < 1 because the loss around the optimal cap is asymmetric - overshooting\n",
+      "# starves the queue tail, which scores zero, while undershooting only gives up the\n",
+      "# shallow slope of the solve-cost CDF. Setting alpha = 0 restores the fixed cap.\n",
+      "CAP_ALPHA = cfg(\"CAP_ALPHA\", 0.0, float)\n",
+      "CAP_MIN = cfg(\"CAP_MIN\", 120.0, float)\n",
+      "CAP_MAX = cfg(\"CAP_MAX\", 1800.0, float)\n",
+      "N_WORKERS = cfg(\"GPUS\", 4, int)\n",
+      "\n",
+      "DFS_SECONDS = cfg(\"DFS_SECONDS\", 540.0, float)\n",
+      "MODEL_PATH = cfg(\"MODEL\", \"/kaggle/input/qwen3_4b_grids15_sft139/transformers/bfloat16/1\")\n",
+      "TRACE_DIR = cfg(\"TRACE\", \"/kaggle/working/trace\")\n",
+      "LORA_R = cfg(\"LORA_R\", 256, int)\n",
+      "SCORE_TRUTH = cfg(\"SCORE_TRUTH\", 0, int)\n",
+      "MAX_CONSECUTIVE_FAILURES = cfg(\"MAX_FAILS\", 4, int)\n",
+      "# Staged allocation: spend STAGE1_AUG of the N_TRAIN_AUG training budget,\n",
+      "# decode one batch, and only finish tasks whose cheap evidence clears\n",
+      "# SCREEN_MIN_CAND candidates. 0 disables staging (single-shot, as NVARC).\n",
+      "STAGE1_AUG = cfg(\"STAGE1_AUG\", 0, int)\n",
+      "SCREEN_MIN_CAND = cfg(\"SCREEN_MIN_CAND\", 1, int)\n",
+      "\n",
+      "# Staging constructs a fresh trainer per stage, which resets the AdamW moments\n",
+      "# and RESTARTS the cosine learning-rate schedule. A promoted task therefore runs\n",
+      "# two decaying schedules where an unstaged task runs one, and that is a second\n",
+      "# difference between the configurations on top of the schedule change itself.\n",
+      "# Setting both configurations to a constant learning rate removes it, at the cost\n",
+      "# of deviating from the published cosine schedule in the same way on both sides -\n",
+      "# which keeps them comparable to each other, which is what the paired design\n",
+      "# needs. \"cosine\" reproduces the original exactly.\n",
+      "LR_SCHED = cfg(\"LR_SCHED\", \"cosine\")\n",
+      "WARMUP_RATIO = cfg(\"WARMUP_RATIO\", 0.1, float)\n",
+      "\n",
+      "\n",
+      "def proportional_cap(queue, end_time, now):\n",
+      "    \"\"\"Per-task cap implied by the budget still available, in seconds.\n",
+      "\n",
+      "    Self-correcting: a run of slow tasks shrinks the cap for everything after\n",
+      "    them, so the tail is still reached. A fixed cap cannot do that, which is why\n",
+      "    an unlucky ordering costs a fixed-cap run the whole tail.\n",
+      "    \"\"\"\n",
+      "    if CAP_ALPHA <= 0:\n",
+      "        return TASK_SECONDS\n",
+      "    try:\n",
+      "        left = max(1, queue.qsize() - N_WORKERS + 1)   # discount the poison pills\n",
+      "    except NotImplementedError:\n",
+      "        return TASK_SECONDS\n",
+      "    remaining = max(0.0, end_time - now)\n",
+      "    cap = CAP_ALPHA * remaining * N_WORKERS / left\n",
+      "    return float(min(CAP_MAX, max(CAP_MIN, cap)))\n",
+      "\n",
+      "\n"
+     ]
+    ],
+    [
+     "copy",
+     48,
+     49
+    ],
+    [
+     "insert",
+     [
+      "    # https://github.com/unslothai/unsloth/issues/2435\n"
+     ]
+    ],
+    [
+     "copy",
+     52,
+     53
+    ],
+    [
+     "copy",
+     54,
+     67
+    ],
+    [
+     "copy",
+     68,
+     69
+    ],
+    [
+     "insert",
+     [
+      "            loss = loss.clone()\n"
+     ]
+    ],
+    [
+     "copy",
+     71,
+     77
+    ],
+    [
+     "copy",
+     78,
+     96
+    ],
+    [
+     "insert",
+     [
+      "def turbo_dfs(model, logits, max_new_tokens, max_score, scores, pos, cache,\n",
+      "              start_time, end_time, dfs_seconds) -> dict:\n"
+     ]
+    ],
+    [
+     "copy",
+     98,
+     99
+    ],
+    [
+     "copy",
+     100,
+     101
+    ],
+    [
+     "copy",
+     102,
+     103
+    ],
+    [
+     "copy",
+     104,
+     117
+    ],
+    [
+     "insert",
+     [
+      "        candidates[i] = sorted(candidates[i], key=lambda x: x[0])\n"
+     ]
+    ],
+    [
+     "copy",
+     120,
+     121
+    ],
+    [
+     "insert",
+     [
+      "    while time.time() - start_time < dfs_seconds and time.time() < end_time:\n"
+     ]
+    ],
+    [
+     "copy",
+     121,
+     124
+    ],
+    [
+     "copy",
+     125,
+     134
+    ],
+    [
+     "copy",
+     135,
+     147
+    ],
+    [
+     "insert",
+     [
+      "            model, logits=outputs.logits[:, -1], max_new_tokens=max_new_tokens - 1,\n",
+      "            max_score=max_score, scores=batch_scores, pos=pos + 1,\n",
+      "            cache=outputs.past_key_values, start_time=start_time, end_time=end_time,\n",
+      "            dfs_seconds=dfs_seconds,\n"
+     ]
+    ],
+    [
+     "copy",
+     156,
+     157
+    ],
+    [
+     "copy",
+     158,
+     167
+    ],
+    [
+     "insert",
+     [
+      "def inference_turbo_dfs(model, prefix_tokens, max_new_tokens, max_score, end_time, dfs_seconds):\n"
+     ]
+    ],
+    [
+     "copy",
+     168,
+     171
+    ],
+    [
+     "insert",
+     [
+      "        model, logits=outputs.logits[:, -1], max_new_tokens=max_new_tokens,\n",
+      "        max_score=max_score, scores=[0.0] * input_ids.size(0), pos=input_ids.size(1),\n",
+      "        cache=outputs.past_key_values, start_time=time.time(), end_time=end_time,\n",
+      "        dfs_seconds=dfs_seconds,\n"
+     ]
+    ],
+    [
+     "copy",
+     180,
+     183
+    ],
+    [
+     "insert",
+     [
+      "        result.append((batch_id, sorted(beams, key=lambda x: x[0])))\n"
+     ]
+    ],
+    [
+     "copy",
+     185,
+     190
+    ],
+    [
+     "insert",
+     [
+      "    batch_query_tokens, batch_answer_tokens, batch_tokens, batch_lengths = [], [], [], []\n"
+     ]
+    ],
+    [
+     "copy",
+     194,
+     203
+    ],
+    [
+     "insert",
+     [
+      "    padded_tokens = [t + [PAD_ID] * (max_len - len(t)) for t in batch_tokens]\n"
+     ]
+    ],
+    [
+     "copy",
+     207,
+     212
+    ],
+    [
+     "insert",
+     [
+      "        ql = len(query_tokens)\n",
+      "        answer_logits = logits[ql - 1:ql - 1 + len(answer_tokens)]\n"
+     ]
+    ],
+    [
+     "copy",
+     214,
+     219
+    ],
+    [
+     "insert",
+     [
+      "def ghash(a):\n",
+      "    a = np.asarray(a)\n",
+      "    return hashlib.sha1(f\"{a.shape}\".encode() + a.astype(np.int8).tobytes()).hexdigest()[:16]\n",
+      "\n",
+      "\n",
+      "def screen_features(batches):\n",
+      "    \"\"\"Label-free difficulty summary from the decode batches seen so far.\n",
+      "\n",
+      "    Every quantity here is already computed by the pipeline for candidate\n",
+      "    selection. Nothing about the answer is used. The point of pulling them out\n",
+      "    separately is that they are available *early* - after one batch out of four -\n",
+      "    which is what makes them usable to decide whether to keep funding a task.\n",
+      "    \"\"\"\n",
+      "    cands = [c for b in batches for c in b[\"cands\"]]\n",
+      "    if not cands:\n",
+      "        return {\"n_cand\": 0, \"n_distinct\": 0, \"best_beam\": None,\n",
+      "                \"top_aug_mean\": None, \"aug_spread\": None, \"top_share\": 0.0}\n",
+      "    beams = [c[\"beam\"] for c in cands]\n",
+      "    order = int(np.argmin(beams))\n",
+      "    hashes = [c[\"hash\"] for c in cands]\n",
+      "    uniq = {}\n",
+      "    for c in cands:\n",
+      "        uniq.setdefault(c[\"hash\"], []).append(c)\n",
+      "    top_hash = hashes[order]\n",
+      "    aug_all = [float(np.mean(c[\"aug\"])) for c in cands if c[\"aug\"]]\n",
+      "    return {\n",
+      "        \"n_cand\": len(cands),\n",
+      "        \"n_distinct\": len(uniq),\n",
+      "        \"best_beam\": float(min(beams)),\n",
+      "        \"top_aug_mean\": float(np.mean(uniq[top_hash][0][\"aug\"])) if uniq[top_hash][0][\"aug\"] else None,\n",
+      "        \"aug_spread\": float(np.std(aug_all)) if len(aug_all) > 1 else 0.0,\n",
+      "        # fraction of candidates agreeing with the best one: a consensus measure\n",
+      "        \"top_share\": len(uniq[top_hash]) / len(cands),\n",
+      "    }\n",
+      "\n",
+      "\n"
+     ]
+    ],
+    [
+     "copy",
+     219,
+     221
+    ],
+    [
+     "copy",
+     223,
+     224
+    ],
+    [
+     "insert",
+     [
+      "        r=LORA_R,\n",
+      "        target_modules=[\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\", \"gate_proj\",\n",
+      "                        \"up_proj\", \"down_proj\", \"embed_tokens\", \"lm_head\"],\n",
+      "        lora_alpha=32, lora_dropout=0.0, bias=\"none\",\n",
+      "        use_gradient_checkpointing=False, random_state=42,\n",
+      "        use_rslora=True, loftq_config=None,\n"
+     ]
+    ],
+    [
+     "copy",
+     233,
+     234
+    ],
+    [
+     "copy",
+     235,
+     236
+    ],
+    [
+     "insert",
+     [
+      "        per_device_eval_batch_size=1, per_device_train_batch_size=1,\n",
+      "        gradient_accumulation_steps=1, num_train_epochs=1,\n",
+      "        warmup_steps=0, warmup_ratio=WARMUP_RATIO, max_grad_norm=1.0,\n",
+      "        learning_rate=5e-5, optim=\"adamw_torch\", weight_decay=0.0,\n",
+      "        lr_scheduler_type=LR_SCHED, seed=42, report_to=\"none\",\n",
+      "        save_strategy=\"no\", eval_strategy=\"no\", logging_strategy=\"steps\",\n",
+      "        logging_steps=4,\n",
+      "        fp16=False, bf16=True, fsdp=\"\", ddp_find_unused_parameters=False,\n",
+      "        dataloader_num_workers=0, gradient_checkpointing=False,\n"
+     ]
+    ],
+    [
+     "copy",
+     259,
+     260
+    ],
+    [
+     "copy",
+     261,
+     263
+    ],
+    [
+     "insert",
+     [
+      "    model_dir = find_model(MODEL_PATH)\n",
+      "    if rank == 0:\n",
+      "        print(f\"[Rank 0] model dir: {model_dir}\", flush=True)\n"
+     ]
+    ],
+    [
+     "copy",
+     263,
+     264
+    ],
+    [
+     "insert",
+     [
+      "        model_name=model_dir, full_finetuning=False, load_in_4bit=False,\n",
+      "        local_files_only=True, use_gradient_checkpointing=False,\n"
+     ]
+    ],
+    [
+     "copy",
+     269,
+     271
+    ],
+    [
+     "copy",
+     272,
+     273
+    ],
+    [
+     "copy",
+     274,
+     281
+    ],
+    [
+     "insert",
+     [
+      "    collator = QwenDataCollatorForCompletionOnlyLM(tokenizer=tokenizer, mlm=False)\n"
+     ]
+    ],
+    [
+     "copy",
+     286,
+     287
+    ],
+    [
+     "copy",
+     288,
+     289
+    ],
+    [
+     "copy",
+     290,
+     292
+    ],
+    [
+     "insert",
+     [
+      "    rerun_mode = os.getenv(\"KAGGLE_IS_COMPETITION_RERUN\")\n",
+      "    base = find_data()\n",
+      "    test_path = os.path.join(\n",
+      "        base, \"arc-agi_test_challenges.json\" if rerun_mode else \"arc-agi_evaluation_challenges.json\")\n",
+      "    sol_path = os.path.join(base, \"arc-agi_evaluation_solutions.json\")\n",
+      "    truth = {}\n",
+      "    truth_grids = {}\n",
+      "    if not rerun_mode and os.path.exists(sol_path):\n",
+      "        with open(sol_path) as f:\n",
+      "            sols = json.load(f)\n",
+      "        truth = {k: [ghash(g) for g in v] for k, v in sols.items()}\n",
+      "        if SCORE_TRUTH:\n",
+      "            truth_grids = sols\n"
+     ]
+    ],
+    [
+     "copy",
+     296,
+     299
+    ],
+    [
+     "insert",
+     [
+      "    dir_outputs = cfg(\"OUTPUTS\", \"/kaggle/inference_outputs\")\n"
+     ]
+    ],
+    [
+     "copy",
+     300,
+     301
+    ],
+    [
+     "insert",
+     [
+      "    os.makedirs(TRACE_DIR, exist_ok=True)\n",
+      "    trace_file = open(os.path.join(TRACE_DIR, f\"rank{rank}.jsonl\"), \"a\", buffering=1)\n"
+     ]
+    ],
+    [
+     "copy",
+     301,
+     302
+    ],
+    [
+     "insert",
+     [
+      "    t_worker0 = time.time()\n",
+      "    order = 0\n",
+      "    consecutive_failures = 0\n"
+     ]
+    ],
+    [
+     "copy",
+     303,
+     304
+    ],
+    [
+     "insert",
+     [
+      "    def solve_one(key, pass_idx, order):\n",
+      "        \"\"\"One task, start to finish.\n"
+     ]
+    ],
+    [
+     "copy",
+     307,
+     308
+    ],
+    [
+     "insert",
+     [
+      "        Split out of the loop so that a failure here costs a single task\n",
+      "        instead of every task still queued. With a 12 h deadline and no\n",
+      "        retry, one unhandled exception used to end the run for that GPU.\n",
+      "        \"\"\"\n",
+      "        nonlocal model\n"
+     ]
+    ],
+    [
+     "copy",
+     312,
+     313
+    ],
+    [
+     "insert",
+     [
+      "        task_cap = proportional_cap(queue, end_time, start_time)\n",
+      "        try:\n",
+      "            q_left = queue.qsize()\n",
+      "        except NotImplementedError:\n",
+      "            q_left = -1\n",
+      "        rec = {\"key\": key, \"pass\": pass_idx, \"rank\": rank, \"order\": order,\n",
+      "               \"t_get\": round(time.time() - t_worker0, 2),\n",
+      "               \"n_train_aug\": N_TRAIN_AUG, \"n_batch_groups\": N_BATCH_GROUPS,\n",
+      "               \"lora_r\": LORA_R, \"task_seconds\": round(task_cap, 1),\n",
+      "               \"cap_alpha\": CAP_ALPHA, \"queue_left\": q_left,\n",
+      "               \"time_left\": round(max(0.0, end_time - start_time), 1),\n",
+      "               \"batches\": [], \"stopped\": \"complete\"}\n",
+      "\n",
+      "        # ---------------------------------------------------------- TTT\n"
+     ]
+    ],
+    [
+     "copy",
+     314,
+     315
+    ],
+    [
+     "insert",
+     [
+      "        set_peft_model_state_dict(model, default_weights.copy(), adapter_name=\"default\")\n"
+     ]
+    ],
+    [
+     "copy",
+     324,
+     325
+    ],
+    [
+     "copy",
+     359,
+     361
+    ],
+    [
+     "insert",
+     [
+      "        ttt_log = {\"n_samples\": 0, \"seconds\": 0.0, \"chunks\": [],\n",
+      "                   \"train_loss\": float(\"nan\"), \"loss_history\": [],\n",
+      "                   \"peak_mem_mb\": 0, \"prompt_tokens\": 0}\n",
+      "\n",
+      "        # Build the FULL training set once, then hand slices of it to run_ttt.\n",
+      "        # A staged run therefore trains on exactly the same samples in exactly the\n",
+      "        # same order as an unstaged one - it just pauses in the middle to look.\n",
+      "        # Generating a fresh augmentation per stage instead would change the\n",
+      "        # training data as well as its timing, and any difference in outcome\n",
+      "        # could no longer be attributed to the schedule.\n",
+      "        full_ds = puzzle_ds.augment(n=N_TRAIN_AUG, shfl_keys=True, seed=1 + 977 * pass_idx)\n",
+      "        full_ds = full_ds.cut_to_len(formatter=formatter, name=\"text\", max_len=max_seq_length)\n",
+      "        full_list = full_ds.as_list(formatter)\n",
+      "\n",
+      "        def run_ttt(lst, tag):\n",
+      "            \"\"\"Train on a slice of this task's augmented demonstrations.\n",
+      "\n",
+      "            The adapter is NOT reset between calls, so a second call continues\n",
+      "            training the first one's adapter instead of starting over. That is\n",
+      "            what makes a cheap screening stage free: its gradient work is kept\n",
+      "            rather than thrown away.\n",
+      "            \"\"\"\n",
+      "            nonlocal model\n",
+      "            if not lst:\n",
+      "                return\n",
+      "            t0 = time.time()\n",
+      "            model = FastLanguageModel.for_training(model)\n",
+      "            with io.StringIO() as buf, redirect_stdout(buf), redirect_stderr(buf):\n",
+      "                trainer = UnslothFixedTrainer(\n",
+      "                    model=model, tokenizer=tokenizer, data_collator=collator,\n",
+      "                    dataset_text_field=\"text\", max_seq_length=max_seq_length,\n",
+      "                    train_dataset=Dataset.from_list(lst),\n",
+      "                    args=UnslothTrainingArguments(**train_args),\n",
+      "                )\n",
+      "                st = trainer.train()\n",
+      "                hist = [h for h in trainer.state.log_history if \"loss\" in h]\n",
+      "                model = trainer.accelerator.unwrap_model(model, keep_fp32_wrapper=False)\n",
+      "                del trainer\n",
+      "            model = FastLanguageModel.for_inference(model)\n",
+      "            gc.collect()\n",
+      "            torch.cuda.empty_cache()\n",
+      "            ttt_log[\"n_samples\"] += len(lst)\n",
+      "            ttt_log[\"seconds\"] = round(ttt_log[\"seconds\"] + time.time() - t0, 2)\n",
+      "            ttt_log[\"train_loss\"] = float(st.metrics.get(\"train_loss\", float(\"nan\")))\n",
+      "            ttt_log[\"loss_history\"] += [round(float(h[\"loss\"]), 5) for h in hist]\n",
+      "            ttt_log[\"peak_mem_mb\"] = max(\n",
+      "                ttt_log[\"peak_mem_mb\"], int(torch.cuda.max_memory_allocated() // 1024 ** 2))\n",
+      "            if not ttt_log[\"prompt_tokens\"]:\n",
+      "                ttt_log[\"prompt_tokens\"] = int(np.mean(\n",
+      "                    [len(tokenizer.encode(x[\"text\"])) for x in lst[:4]]))\n",
+      "            ttt_log[\"chunks\"].append({\"tag\": tag, \"n_samples\": len(lst),\n",
+      "                                      \"seconds\": round(time.time() - t0, 2)})\n",
+      "\n",
+      "        # ---------------------------------------------------------- decode setup\n",
+      "        eval_ds = puzzle_ds_multi.augment(n=DECODE_AUG_N, seed=2 + 977 * pass_idx)\n",
+      "        eval_ds = eval_ds.cut_to_len(formatter=formatter, name=\"input\",\n",
+      "                                     max_len=max_seq_length - max_new_tokens)\n"
+     ]
+    ],
+    [
+     "copy",
+     363,
+     369
+    ],
+    [
+     "insert",
+     [
+      "        # NVARC's grouping for the first 16 views, kept bit-identical so that\n",
+      "        # DECODE_AUG_N=2 reproduces the original exactly. Extra views beyond the\n",
+      "        # first 16 are grouped in fours after it, so raising DECODE_AUG_N only\n",
+      "        # ever appends batches and never reshuffles the existing ones.\n",
+      "        groups = defaultdict(list)\n",
+      "        for test_id, subkeys in test_id_to_subkeys.items():\n",
+      "            for gi, offs in enumerate(((0, 4), (2, 6), (8, 12), (10, 14))):\n",
+      "                batch = []\n",
+      "                for offset in offs:\n",
+      "                    batch.extend(subkeys[offset:offset + 2])\n",
+      "                if batch:\n",
+      "                    groups[gi].append(batch)\n",
+      "            extra = subkeys[16:]\n",
+      "            for j in range(0, len(extra), 4):\n",
+      "                chunk = extra[j:j + 4]\n",
+      "                if chunk:\n",
+      "                    groups[4 + j // 4].append(chunk)\n"
+     ]
+    ],
+    [
+     "copy",
+     369,
+     370
+    ],
+    [
+     "insert",
+     [
+      "        for gi in range(N_BATCH_GROUPS):\n",
+      "            batches.extend(groups.get(gi, []))\n"
+     ]
+    ],
+    [
+     "copy",
+     396,
+     397
+    ],
+    [
+     "insert",
+     [
+      "        known_scores = {}\n",
+      "        dec_seconds = [0.0]\n"
+     ]
+    ],
+    [
+     "copy",
+     400,
+     401
+    ],
+    [
+     "insert",
+     [
+      "        # Flat record index -> decode-group index. One record is emitted per\n",
+      "        # (group, test output), so the flat index conflates the two whenever a\n",
+      "        # task has more than one output - which 41% of them do.\n",
+      "        group_of = {}\n",
+      "        _seen = defaultdict(int)\n",
+      "        for _i, _sk in enumerate(batches):\n",
+      "            _ti = _sk[0].split(\".\")[0].split(\"_\")[1] if _sk else \"?\"\n",
+      "            group_of[_i] = _seen[_ti]\n",
+      "            _seen[_ti] += 1\n"
+     ]
+    ],
+    [
+     "copy",
+     402,
+     403
+    ],
+    [
+     "insert",
+     [
+      "        def decode_batches(batch_list, first_index):\n",
+      "            \"\"\"Decode a slice of the batch schedule. Returns False if time ran out.\n"
+     ]
+    ],
+    [
+     "copy",
+     407,
+     408
+    ],
+    [
+     "insert",
+     [
+      "            Split out of one long loop so that training can happen between\n",
+      "            slices: a staged budget decodes once, decides, and only then spends\n",
+      "            the rest of its training.\n",
+      "            \"\"\"\n",
+      "            t_dec0 = time.time()\n",
+      "            with torch.inference_mode():\n",
+      "                for off, subkeys in enumerate(batch_list):\n",
+      "                    bi = first_index + off\n",
+      "                    if time.time() - start_time > task_cap:\n",
+      "                        rec[\"stopped\"] = \"task_timeout\"\n",
+      "                        dec_seconds[0] += time.time() - t_dec0\n",
+      "                        return False\n",
+      "                    if time.time() > end_time:\n",
+      "                        rec[\"stopped\"] = \"global_deadline\"\n",
+      "                        dec_seconds[0] += time.time() - t_dec0\n",
+      "                        return False\n"
+     ]
+    ],
+    [
+     "copy",
+     409,
+     410
+    ],
+    [
+     "insert",
+     [
+      "                    t_b0 = time.time()\n",
+      "                    tokens = [tokenizer.encode(eval_ds.get(sk, formatter)[\"input\"])\n",
+      "                              for sk in subkeys]\n",
+      "                    dfs_result = inference_turbo_dfs(model, tokens, max_new_tokens,\n",
+      "                                                     max_score, end_time, DFS_SECONDS)\n"
+     ]
+    ],
+    [
+     "copy",
+     414,
+     415
+    ],
+    [
+     "insert",
+     [
+      "                    brec = {\"i\": bi, \"g\": group_of[bi], \"cands\": []}\n",
+      "                    for subkey_id, scored_beams in dfs_result:\n",
+      "                        subkey = subkeys[subkey_id]\n",
+      "                        bk = subkey.split(\".\")[0]\n",
+      "                        test_idx = int(bk.split(\"_\")[1])\n",
+      "                        base_id = bk.split(\"_\")[0]\n",
+      "                        decoded_result = []\n",
+      "                        for beam_score, tks in scored_beams:\n",
+      "                            array = formatter.convert_tokens_to_array(tks)\n",
+      "                            if array is None:\n",
+      "                                continue\n",
+      "                            solution = puzzle_ds_multi.invert_mod(array, subkey, inv_perm=True)\n",
+      "                            grid_id = (bk, tuple(map(tuple, solution)))\n",
+      "                            if grid_id in known_scores:\n",
+      "                                augmented_scores = known_scores[grid_id]\n",
+      "                            else:\n",
+      "                                aug_dataset = ArcDataset(\n",
+      "                                    keys=[bk], queries={bk: puzzle_ds_multi.queries.get(bk)},\n",
+      "                                    replies={bk: [solution.tolist()]},\n",
+      "                                )\n",
+      "                                aug_dataset = aug_dataset.augment(seed=hash(bk) % 1024 ** 2)\n",
+      "                                aug_dataset = aug_dataset.cut_to_len(\n",
+      "                                    formatter=formatter, name=\"input\",\n",
+      "                                    max_len=max_seq_length - max_new_tokens)\n",
+      "                                aq, aa = [], []\n",
+      "                                for s in aug_dataset.as_list(formatter):\n",
+      "                                    aq.append(s[\"input\"])\n",
+      "                                    aa.append(s[\"reply\"])\n",
+      "                                augmented_scores = (calc_scores(aq[:4], aa[:4], tokenizer, model)\n",
+      "                                                    + calc_scores(aq[4:], aa[4:], tokenizer, model))\n",
+      "                                known_scores[grid_id] = augmented_scores\n"
+     ]
+    ],
+    [
+     "copy",
+     416,
+     417
+    ],
+    [
+     "insert",
+     [
+      "                            h = ghash(solution)\n",
+      "                            corr = None\n",
+      "                            if truth.get(base_id) and test_idx < len(truth[base_id]):\n",
+      "                                corr = bool(h == truth[base_id][test_idx])\n",
+      "                            brec[\"cands\"].append({\n",
+      "                                \"sub\": subkey, \"test_idx\": test_idx,\n",
+      "                                \"beam\": round(float(beam_score), 5),\n",
+      "                                \"aug\": [round(float(s), 5) for s in augmented_scores],\n",
+      "                                \"hash\": h, \"shape\": list(np.shape(solution)), \"correct\": corr,\n",
+      "                            })\n",
+      "                            decoded_result.append({\n",
+      "                                \"beam_score\": beam_score,\n",
+      "                                \"score_aug\": augmented_scores,\n",
+      "                                \"solution\": solution,\n",
+      "                            })\n",
+      "                        if decoded_result:\n",
+      "                            fname = subkey if pass_idx == 0 else f\"{subkey}.p{pass_idx}\"\n",
+      "                            with bz2.BZ2File(os.path.join(dir_outputs, fname), \"w\") as f:\n",
+      "                                pickle.dump(decoded_result, f)\n"
+     ]
+    ],
+    [
+     "copy",
+     418,
+     419
+    ],
+    [
+     "insert",
+     [
+      "                    brec[\"seconds\"] = round(time.time() - t_b0, 2)\n",
+      "                    rec[\"batches\"].append(brec)\n",
+      "                    if group_of.get(bi, 0) == 0:\n",
+      "                        rec[\"screen_after_1\"] = screen_features(\n",
+      "                            [b for b in rec[\"batches\"] if b.get(\"g\", 0) == 0])\n",
+      "            dec_seconds[0] += time.time() - t_dec0\n",
+      "            return True\n"
+     ]
+    ],
+    [
+     "copy",
+     422,
+     423
+    ],
+    [
+     "insert",
+     [
+      "        # --------------------------------------------- staged or single-shot\n",
+      "        # Staged: spend a small slice of the training budget, decode one batch,\n",
+      "        # and only finish the task if that cheap evidence looks like anything.\n",
+      "        # Justified by measurement rather than intuition: training degrades the\n",
+      "        # tasks it cannot solve (dNLL +5.37, p=0.012), a majority of tasks are\n",
+      "        # never solved at any budget, and the candidate count after one cheap\n",
+      "        # decode predicts solvability out of sample at AUC 0.70.\n",
+      "        staged = 0 < STAGE1_AUG < N_TRAIN_AUG and len(batches) > 1\n",
+      "        rec[\"staged\"] = bool(staged)\n",
+      "        if staged:\n",
+      "            n1 = max(1, len(full_list) * STAGE1_AUG // N_TRAIN_AUG)\n",
+      "            run_ttt(full_list[:n1], \"probe\")\n",
+      "            # Group 0 for EVERY test output. `batches` is laid out group-major,\n",
+      "            # so the first len(groups[0]) records are exactly that. Slicing [:1]\n",
+      "            # would probe only the first output of a multi-output task and screen\n",
+      "            # the rest on no evidence at all.\n",
+      "            n_probe = max(1, len(groups.get(0, [])))\n",
+      "            alive = decode_batches(batches[:n_probe], 0)\n",
+      "            screen = rec.get(\"screen_after_1\") or screen_features(rec[\"batches\"])\n",
+      "            promote = screen[\"n_cand\"] >= SCREEN_MIN_CAND\n",
+      "            rec[\"screen_decision\"] = {\"n_cand\": screen[\"n_cand\"],\n",
+      "                                      \"threshold\": SCREEN_MIN_CAND, \"promoted\": bool(promote)}\n",
+      "            if alive and promote:\n",
+      "                run_ttt(full_list[n1:], \"promote\")\n",
+      "                decode_batches(batches[n_probe:], n_probe)\n",
+      "            elif alive:\n",
+      "                rec[\"stopped\"] = \"screened_out\"\n",
+      "        else:\n",
+      "            run_ttt(full_list, \"single\")\n",
+      "            decode_batches(batches, 0)\n"
+     ]
+    ],
+    [
+     "copy",
+     424,
+     425
+    ],
+    [
+     "insert",
+     [
+      "        rec[\"ttt\"] = ttt_log\n"
+     ]
+    ],
+    [
+     "copy",
+     428,
+     429
+    ],
+    [
+     "insert",
+     [
+      "        # ------------------------------------------- ground-truth likelihood\n",
+      "        # A diagnostic, not something a submission could do: score the *correct*\n",
+      "        # answer under the finished adapter. Continuous, so a dose-response curve\n",
+      "        # is readable at small n where a binary solve count is not. Off by\n",
+      "        # default; only meaningful where solutions are published.\n",
+      "        if SCORE_TRUTH and truth_grids.get(key):\n",
+      "            t_s0 = time.time()\n",
+      "            scores = {}\n",
+      "            for sk in puzzle_ds_multi.keys:\n",
+      "                ti = int(sk.split(\"_\")[1])\n",
+      "                grids = truth_grids[key]\n",
+      "                if ti >= len(grids):\n",
+      "                    continue\n",
+      "                gt = ArcDataset(keys=[sk],\n",
+      "                                queries={sk: puzzle_ds_multi.queries.get(sk)},\n",
+      "                                replies={sk: [grids[ti]]})\n",
+      "                gt = gt.augment(seed=7)\n",
+      "                gt = gt.cut_to_len(formatter=formatter, name=\"input\",\n",
+      "                                   max_len=max_seq_length - max_new_tokens)\n",
+      "                q, an = [], []\n",
+      "                for s in gt.as_list(formatter):\n",
+      "                    q.append(s[\"input\"])\n",
+      "                    an.append(s[\"reply\"])\n",
+      "                with torch.inference_mode():\n",
+      "                    vals = (calc_scores(q[:4], an[:4], tokenizer, model)\n",
+      "                            + calc_scores(q[4:], an[4:], tokenizer, model))\n",
+      "                scores[ti] = [round(float(v), 4) for v in vals]\n",
+      "            vals_all = [v for vs in scores.values() for v in vs]\n",
+      "            rec[\"truth_nll\"] = {\n",
+      "                \"per_test\": scores,\n",
+      "                \"mean\": round(float(np.mean(vals_all)), 4) if vals_all else None,\n",
+      "                \"best\": round(float(np.min(vals_all)), 4) if vals_all else None,\n",
+      "                \"seconds\": round(time.time() - t_s0, 2),\n",
+      "            }\n"
+     ]
+    ],
+    [
+     "copy",
+     430,
+     431
+    ],
+    [
+     "insert",
+     [
+      "        rec[\"decode_seconds\"] = round(dec_seconds[0], 2)\n",
+      "        rec[\"total_seconds\"] = round(time.time() - start_time, 2)\n",
+      "        rec[\"decode_peak_mem_mb\"] = int(torch.cuda.max_memory_allocated() // 1024 ** 2)\n",
+      "        rec[\"screen_final\"] = screen_features(rec[\"batches\"])\n",
+      "        rec[\"n_test\"] = len(puzzle_ds_multi.keys)\n",
+      "        rec[\"any_correct\"] = any(c.get(\"correct\") for b in rec[\"batches\"] for c in b[\"cands\"])\n",
+      "        trace_file.write(json.dumps(rec) + \"\\n\")\n",
+      "        print(f\"[Rank {rank}] {key} ttt={ttt_log['seconds']}s dec={rec['decode_seconds']}s \"\n",
+      "              f\"tot={rec['total_seconds']}s cands={rec['screen_final']['n_cand']} \"\n",
+      "              f\"hit={rec['any_correct']} {'STAGED' if staged else ''}\"\n",
+      "              f\"{'' if not staged else ('promoted' if rec['screen_decision']['promoted'] else 'SCREENED-OUT')}\",\n",
+      "              flush=True)\n"
+     ]
+    ],
+    [
+     "copy",
+     432,
+     433
+    ],
+    [
+     "insert",
+     [
+      "    while not queue.empty():\n",
+      "        if time.time() > end_time:\n",
+      "            print(f\"[Rank {rank}] global deadline reached, {queue.qsize()} tasks unserved\", flush=True)\n",
+      "            break\n",
+      "        key = queue.get()\n",
+      "        if key is None:\n",
+      "            break\n"
+     ]
+    ],
+    [
+     "copy",
+     459,
+     460
+    ],
+    [
+     "insert",
+     [
+      "        # \"<task>#p<k>\" marks a repeat pass: same task, different augmentation\n",
+      "        # seed, results written under a distinct filename so the decoder pools\n",
+      "        # both passes instead of the second overwriting the first.\n",
+      "        pass_idx = 0\n",
+      "        if \"#p\" in key:\n",
+      "            key, _, tag = key.partition(\"#p\")\n",
+      "            pass_idx = int(tag)\n"
+     ]
+    ],
+    [
+     "copy",
+     463,
+     464
+    ],
+    [
+     "insert",
+     [
+      "        try:\n",
+      "            solve_one(key, pass_idx, order)\n",
+      "            consecutive_failures = 0\n",
+      "        except Exception as exc:                    # never let one task end the run\n",
+      "            import traceback\n",
+      "            consecutive_failures += 1\n",
+      "            print(f\"[Rank {rank}] TASK FAILED {key} pass={pass_idx}: \"\n",
+      "                  f\"{type(exc).__name__}: {exc}\", flush=True)\n",
+      "            traceback.print_exc()\n",
+      "            trace_file.write(json.dumps({\"key\": key, \"pass\": pass_idx,\n",
+      "                                         \"rank\": rank, \"order\": order,\n",
+      "                                         \"error\": f\"{type(exc).__name__}: {exc}\"}) + \"\\n\")\n",
+      "            gc.collect()\n",
+      "            torch.cuda.empty_cache()\n",
+      "            # Isolating failures is right for a bad task; it is wrong for a bad\n",
+      "            # environment, where every task fails identically and the loop would\n",
+      "            # spend the whole budget rediscovering that. Stop after a run of them.\n",
+      "            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:\n",
+      "                print(f\"[Rank {rank}] {consecutive_failures} consecutive failures - \"\n",
+      "                      f\"this is environmental, not task-specific. Stopping.\", flush=True)\n",
+      "                break\n",
+      "        order += 1\n",
+      "\n",
+      "    # How much of the queue never got served: the tail of a FIFO queue under a\n",
+      "    # hard global deadline. Read the size rather than draining it - draining\n",
+      "    # would steal work from the other three ranks that are still running.\n",
+      "    try:\n",
+      "        left = queue.qsize()\n",
+      "    except NotImplementedError:\n",
+      "        left = -1\n",
+      "    trace_file.write(json.dumps({\"rank\": rank, \"queue_left_at_exit\": left,\n",
+      "                                 \"tasks_served\": order,\n",
+      "                                 \"worker_seconds\": round(time.time() - t_worker0, 2)}) + \"\\n\")\n",
+      "    trace_file.close()\n"
+     ]
+    ]
+   ]
+  },
+  "starter_traced.py": {
+   "upstream": "starter.py",
+   "upstream_sha256": "c3f0b49bd7fed7679eb8d128abc07517f4ec423613a8c20f17eb8b8b982ab3d4",
+   "sha256": "0fc9b0daa1c7b83ebd88679cb24a681359f891ee24af9c6297f07953edbbdfeb",
+   "ops": [
+    [
+     "insert",
+     [
+      "\"\"\"Launcher: fills the task queue and forks one worker per GPU.\n",
+      "\n",
+      "The queue *ordering* is a config knob here, because it is one of the things\n",
+      "under study. NVARC uses JSON key order, which is arbitrary; a hard global\n",
+      "deadline turns arbitrary order into an arbitrary choice of which tasks get zero\n",
+      "compute.\n",
+      "\"\"\"\n"
+     ]
+    ],
+    [
+     "copy",
+     0,
+     3
+    ],
+    [
+     "copy",
+     4,
+     9
+    ],
+    [
+     "copy",
+     10,
+     11
+    ],
+    [
+     "insert",
+     [
+      "    import torch\n"
+     ]
+    ],
+    [
+     "copy",
+     12,
+     14
+    ],
+    [
+     "insert",
+     [
+      "    # Unsloth patches the process on import; staggering avoids a race between ranks.\n"
+     ]
+    ],
+    [
+     "copy",
+     15,
+     18
+    ],
+    [
+     "insert",
+     [
+      "\n",
+      "    from arc_solver_traced import worker\n"
+     ]
+    ],
+    [
+     "copy",
+     20,
+     23
+    ],
+    [
+     "insert",
+     [
+      "    print(f\"[Rank {rank}] start!\", flush=True)\n"
+     ]
+    ],
+    [
+     "copy",
+     26,
+     27
+    ],
+    [
+     "insert",
+     [
+      "    print(f\"[Rank {rank}] done!\", flush=True)\n",
+      "\n",
+      "\n",
+      "def order_keys(keys, mode, ch):\n",
+      "    if mode == \"given\":\n",
+      "        return keys\n",
+      "    if mode == \"shuffle\":\n",
+      "        import random\n",
+      "        r = random.Random(0)\n",
+      "        k = list(keys)\n",
+      "        r.shuffle(k)\n",
+      "        return k\n",
+      "    if mode == \"small_first\":\n",
+      "        # cheapest-looking first, by total demonstration area. A pure\n",
+      "        # scheduling change: no task is treated differently, only sooner.\n",
+      "        def area(k):\n",
+      "            t = ch[k]\n",
+      "            return sum(len(p[\"input\"]) * len(p[\"input\"][0]) +\n",
+      "                       len(p[\"output\"]) * len(p[\"output\"][0]) for p in t[\"train\"])\n",
+      "        return sorted(keys, key=area)\n",
+      "    raise ValueError(mode)\n"
+     ]
+    ],
+    [
+     "copy",
+     29,
+     32
+    ],
+    [
+     "copy",
+     33,
+     35
+    ],
+    [
+     "insert",
+     [
+      "    parser.add_argument(\"--order\", default=os.getenv(\"ARCB_ORDER\", \"given\"))\n",
+      "    parser.add_argument(\"--limit\", type=int, default=int(os.getenv(\"ARCB_LIMIT\", \"0\")))\n",
+      "    parser.add_argument(\"--gpus\", type=int, default=int(os.getenv(\"ARCB_GPUS\", \"0\")))\n"
+     ]
+    ],
+    [
+     "copy",
+     35,
+     37
+    ],
+    [
+     "insert",
+     [
+      "    if args.gpus <= 0:\n",
+      "        # Don't hard-code 4: a fallback to a two-GPU shape would otherwise crash\n",
+      "        # in mp.spawn rather than just running slower.\n",
+      "        import torch\n",
+      "        args.gpus = max(1, torch.cuda.device_count())\n",
+      "\n"
+     ]
+    ],
+    [
+     "copy",
+     37,
+     38
+    ],
+    [
+     "insert",
+     [
+      "    from arc_paths import find_data, describe_inputs\n",
+      "    print(describe_inputs(), flush=True)\n",
+      "    base = find_data()\n",
+      "    test_path = os.path.join(\n",
+      "        base, \"arc-agi_test_challenges.json\" if rerun_mode else \"arc-agi_evaluation_challenges.json\")\n"
+     ]
+    ],
+    [
+     "copy",
+     38,
+     39
+    ],
+    [
+     "insert",
+     [
+      "    with open(test_path) as f:\n"
+     ]
+    ],
+    [
+     "copy",
+     45,
+     47
+    ],
+    [
+     "insert",
+     [
+      "    keys = order_keys(list(data.keys()), args.order, data)\n",
+      "    # The limit applies to the commit run only. Kaggle scores a submission by\n",
+      "    # re-executing this notebook against the hidden test set, and that execution\n",
+      "    # must cover every task - a limit leaking into it would silently truncate the\n",
+      "    # submission. The commit run is only a rehearsal plus a measurement, so\n",
+      "    # shortening it saves GPU quota without touching the score.\n",
+      "    if args.limit and not rerun_mode:\n",
+      "        keys = keys[: args.limit]\n",
+      "        print(f\"commit run limited to {args.limit} tasks; the scored rerun is not limited\",\n",
+      "              flush=True)\n",
+      "    print(f\"queueing {len(keys)} tasks, order={args.order}, gpus={args.gpus}\", flush=True)\n",
+      "\n",
+      "    os.makedirs(\"/kaggle/working/trace\", exist_ok=True)\n",
+      "    with open(\"/kaggle/working/trace/queue_order.json\", \"w\") as f:\n",
+      "        json.dump({\"order\": args.order, \"keys\": keys}, f)\n",
+      "\n",
+      "    # Multi-pass, enqueued pass-major: every task gets its first pass before any\n",
+      "    # task gets a second. If the deadline lands mid-pass-2 the run degrades by\n",
+      "    # losing second passes, never by starving a task of its first - which is the\n",
+      "    # failure mode a single generous pass has. A later pass re-runs test-time\n",
+      "    # training under a different augmentation seed, so its candidates are\n",
+      "    # decorrelated from the first pass's; the decoder pools them by task id and\n",
+      "    # votes over the union.\n",
+      "    passes = max(1, int(os.getenv(\"ARCB_PASSES\", \"1\")))\n"
+     ]
+    ],
+    [
+     "copy",
+     47,
+     48
+    ],
+    [
+     "insert",
+     [
+      "    for p in range(passes):\n",
+      "        for k in keys:\n",
+      "            queue.put(k if p == 0 else f\"{k}#p{p}\")\n",
+      "    for _ in range(args.gpus):        # one poison pill per worker\n",
+      "        queue.put(None)\n",
+      "    print(f\"queued {len(keys)} tasks x {passes} pass(es)\", flush=True)\n"
+     ]
+    ],
+    [
+     "copy",
+     48,
+     49
+    ],
+    [
+     "insert",
+     [
+      "    mp.spawn(local_worker, args=(queue, args.end_time), nprocs=args.gpus, join=True)\n"
+     ]
+    ]
+   ]
+  }
+ }
+}

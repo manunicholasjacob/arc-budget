@@ -1,0 +1,26 @@
+# Never commit credentials. The Colab sweep notebook asks for a Kaggle token at run time.
+colab/*KEYED*.ipynb
+**/kaggle.json
+**/access_token
+.env
+
+# Competition data is downloaded, not redistributed
+data/
+
+# Third-party notebooks used as references
+refs*/
+
+# Large or regenerable
+runs/**/unsloth_compiled_cache/
+runs/**/submission.json
+runs/**/*.log
+**/__pycache__/
+*.pyc
+*.bak*
+
+# NVARC's unchanged files are fetched by gpu/fetch_upstream.py, never committed
+gpu/arc_loader.py
+gpu/arc_decoder.py
+# Rebuilt from the public NVARC notebook by gpu/rebuild_derived.py, never committed
+gpu/arc_solver_traced.py
+gpu/starter_traced.py
