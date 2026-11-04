@@ -1,4 +1,4 @@
-MIT No Attribution License (MIT-0)
+MIT No Attribution
 
 Copyright 2026 Manu Nicholas Jacob
 
@@ -16,13 +16,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-SCOPE
-
-This licence covers the original work of this project only. Parts of the files
-under `gpu/` and the generated notebooks are the work of other authors (NVARC,
-the ARC Prize 2025 winning solution, which builds on the ARChitects' ARC Prize
-2024 code). Those parts are not relicensed by this file; their origin and terms
-are listed in `THIRD_PARTY_NOTICES.md`.
