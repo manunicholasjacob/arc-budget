@@ -15,7 +15,8 @@ script (`gpu/derived_edits.json`: line ranges to copy from NVARC's files, plus t
 | `gpu/starter_traced.py` | derived from the same notebook's starter cell; queue ordering and telemetry added | not included as a file; `python gpu/rebuild_derived.py` |
 | base model `sorokin/qwen3_4b_grids15_sft139` | Kaggle model by NVARC; the Kaggle model instance lists "Apache 2.0" | not redistributed |
 | `sorokin/pip-install-unsloth-flash-patch` | Kaggle notebook used as an environment source | not redistributed |
-| ARC-AGI-2 data | ARC Prize Foundation; the competition rules list it as Apache 2.0 | not redistributed; download from Kaggle |
+| ARC-AGI-2 test outputs | ARC Prize Foundation, github.com/arcprize/ARC-AGI-2, Apache License 2.0 (`LICENSES/Apache-2.0.txt`) | included, re-encoded as hexadecimal strings, in the `truth` field of the three `results/profile_*.json` files (172 evaluation outputs in two of them, 1,076 training outputs in the third) |
+| ARC-AGI-2 task files (inputs and demonstrations) | same source and licence | not included; download from Kaggle or the repository above |
 
 ## Licences, verified 3 November 2026
 

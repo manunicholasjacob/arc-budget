@@ -54,7 +54,7 @@ replayed budget depends on.
 
 ### 2. The checks that need the competition data
 
-The ARC-AGI-2 data is not redistributed here. Accept the competition rules on Kaggle, then:
+The ARC-AGI-2 task files are not included here. Accept the competition rules on Kaggle, then:
 
 ```bash
 pip install kaggle
@@ -62,8 +62,15 @@ kaggle competitions download -c arc-prize-2026-arc-agi-2 -p data && unzip -o dat
 python check.py
 ```
 
-Only the budget-replay test, the multi-output count and the local public-split scores need it. The traces store
-candidate hashes, scores and correctness flags, not grids.
+Only the budget-replay test, the multi-output count and the local public-split scores need it. The traces in `runs/`
+store candidate hashes, scores and correctness flags, not grids.
+
+Three result files do contain ARC-AGI-2 grids, encoded as hexadecimal strings. The `truth` field of
+`results/profile_evaluation_cap60000_d3.json` and `results/profile_evaluation_deep_d4.json` holds the 172 test outputs
+of the public evaluation set, and `results/profile_training_cap60000_d3.json` holds the 1,076 test outputs of the
+training set. The training file also holds 167 grids predicted by the symbolic search (`preds`). The solutions are
+published by the ARC Prize Foundation at github.com/arcprize/ARC-AGI-2 under the Apache License 2.0
+(`LICENSES/Apache-2.0.txt`). Leave these three files out of anything used to train or evaluate a model on ARC-AGI-2.
 
 ### 3. Re-run the GPU experiments (Kaggle, 4x L4, about 10 hours of a 12-hour budget)
 
@@ -124,5 +131,6 @@ notebook asks for your Kaggle access token at run time to download the model and
 
 ## Licence and citation
 
-This project's own code: MIT-0 (see `LICENSE`). NVARC's code and the base model are third-party work; see
-`THIRD_PARTY_NOTICES.md`. To cite this repository, use `CITATION.cff` (GitHub's "Cite this repository" button).
+This project's own code: MIT-0 (see `LICENSE`). NVARC's code, the base model and the ARC-AGI-2 grids in three result
+files are third-party work; see `THIRD_PARTY_NOTICES.md`. To cite this repository, use `CITATION.cff` (GitHub's "Cite
+this repository" button).
